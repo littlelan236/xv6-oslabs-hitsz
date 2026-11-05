@@ -18,8 +18,31 @@ struct spinlock pid_lock;
 extern void forkret(void);
 static void wakeup1(struct proc *chan);
 static void freeproc(struct proc *p);
+static int print_next_runnable;
 
 extern char trampoline[];  // trampoline.S
+
+// Human-readable names used by the exit/yield debug output.
+// The course output function spells RUNNABLE as "runble".
+static char *procstate_name(enum procstate state) {
+  switch (state) {
+    case UNUSED:
+      return "unused";
+    case SLEEPING:
+      return "sleep";
+    case RUNNABLE:
+      return "runble";
+    case RUNNING:
+      return "run";
+    case ZOMBIE:
+      return "zombie";
+  }
+  return "unknown";
+}
+
+// Ask the scheduler to report the process it picks next.  Called by
+// sys_yield() so that the message appears only for an explicit yield.
+void yield_print_next(void) { print_next_runnable = 1; }
 
 // initialize the proc table at boot time.
 void procinit(void) {
@@ -338,6 +361,21 @@ void exit(int status) {
 
   acquire(&p->lock);
 
+  // Report the exiting process's parent and children while the parent
+  // relationships are still intact (i.e. before reparent()).
+  exit_info("proc %d exit, parent pid %d, name %s, state %s\n", p->pid, p->parent->pid,
+            p->parent->name, procstate_name(p->parent->state));
+  int child_no = 0;
+  for (struct proc *cp = proc; cp < &proc[NPROC]; cp++) {
+    if (cp->parent == p) {
+      acquire(&cp->lock);
+      exit_info("proc %d exit, child %d, pid %d, name %s, state %s\n", p->pid, child_no, cp->pid,
+                cp->name, procstate_name(cp->state));
+      child_no++;
+      release(&cp->lock);
+    }
+  }
+
   // Give any children to init.
   reparent(p);
 
@@ -355,8 +393,10 @@ void exit(int status) {
 }
 
 // Wait for a child process to exit and return its pid.
+// flags == 0 blocks until a child is reclaimable; flags == 1 returns
+// immediately with -1 when no zombie child is available.
 // Return -1 if this process has no children.
-int wait(uint64 addr) {
+int wait(uint64 addr, int flags) {
   struct proc *np;
   int havekids, pid;
   struct proc *p = myproc();
@@ -394,8 +434,9 @@ int wait(uint64 addr) {
       }
     }
 
-    // No point waiting if we don't have any children.
-    if (!havekids || p->killed) {
+    // No point waiting if we don't have any children, were killed,
+    // or the caller asked for a non-blocking wait.
+    if (!havekids || p->killed || flags == 1) {
       release(&p->lock);
       return -1;
     }
@@ -430,6 +471,11 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        if (print_next_runnable) {
+          exit_info("Next runnable process pid is %d and user pc is %p\n", p->pid,
+                    p->trapframe->epc);
+          print_next_runnable = 0;
+        }
         swtch(&c->context, &p->context);
 
         // Process is done running for now.

@@ -20,8 +20,20 @@ uint64 sys_fork(void) { return fork(); }
 
 uint64 sys_wait(void) {
   uint64 p;
+  int flags;
   if (argaddr(0, &p) < 0) return -1;
-  return wait(p);
+  if (argint(1, &flags) < 0) return -1;
+  return wait(p, flags);
+}
+
+uint64 sys_yield(void) {
+  struct proc *p = myproc();
+  exit_info("Save the context of the process to the memory region from address %p to %p\n",
+            &p->context, &p->context + 1);
+  exit_info("Current running process pid is %d and user pc is %p\n", p->pid, p->trapframe->epc);
+  yield_print_next();
+  yield();
+  return 0;
 }
 
 uint64 sys_sbrk(void) {
