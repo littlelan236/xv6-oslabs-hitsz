@@ -5,6 +5,8 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
+#include "spinlock.h"
+#include "proc.h"
 
 /*
  * the kernel's page table.
@@ -14,6 +16,84 @@ pagetable_t kernel_pagetable;
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[];  // trampoline.S
+
+// 递归释放内核页表结构；叶子映射指向的共享物理页由其他路径管理。
+// 只释放页表结构占用的物理页，不释放叶子映射指向的物理页。
+static void kvmfreewalk(pagetable_t pt) {
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pt[i];
+    // V=1 且 RWX=0 表示下级页表，沿着 PPN 继续递归。
+    if ((pte & PTE_V) && !(pte & (PTE_R | PTE_W | PTE_X)))
+      kvmfreewalk((pagetable_t)PTE2PA(pte));
+  }
+  kfree(pt);
+}
+
+// 释放进程私有内核表，同时保护用户页表拥有的共享下级表。
+void kvmfree(pagetable_t pt) {
+  // User leaf tables belong to the user page table, not this private tree.
+  if (pt[0] & PTE_V) {
+    // 先清掉低地址用户项，避免随后递归释放共享的用户 L0 页表。
+    pagetable_t middle = (pagetable_t)PTE2PA(pt[0]);
+    for (int i = 0; i < PX(1, PLIC); i++) middle[i] = 0;
+  }
+  kvmfreewalk(pt);
+}
+
+// 创建一张进程专属内核页表，并加入设备、内核代码和数据映射。
+// 参考下面的 kvminit；这里创建独立内核页表，并省去 CLINT 映射。
+pagetable_t kvmcreate(void) {
+  pagetable_t pt = uvmcreate(); // 分配并清零根页表页。
+  if (!pt) return 0;
+  // 任一固定映射失败都统一清理已创建的页表结构。
+  if (mappages(pt, UART0, PGSIZE, UART0, PTE_R | PTE_W) < 0 ||
+      mappages(pt, VIRTIO0, PGSIZE, VIRTIO0, PTE_R | PTE_W) < 0 ||
+      mappages(pt, PLIC, 0x400000, PLIC, PTE_R | PTE_W) < 0 ||
+      mappages(pt, KERNBASE, (uint64)etext - KERNBASE, KERNBASE, PTE_R | PTE_X) < 0 ||
+      mappages(pt, (uint64)etext, PHYSTOP - (uint64)etext, (uint64)etext, PTE_R | PTE_W) < 0 ||
+      mappages(pt, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X) < 0) {
+    kvmfree(pt);
+    return 0;
+  }
+  return pt;
+}
+
+// 让内核页表共享用户页表的低地址映射，以便内核直接访问用户 VA。
+void kvmsync(pagetable_t kernel, pagetable_t user) {
+  pagetable_t kmid = (pagetable_t)PTE2PA(kernel[0]); // 内核低地址 L1 表。
+  // 用户根表可能尚未建立低地址映射，先检查 V 位。
+  pagetable_t umid = (user[0] & PTE_V) ? (pagetable_t)PTE2PA(user[0]) : 0;
+  // 只复制 PLIC 之前的用户项，保留内核设备映射。
+  for (int i = 0; i < PX(1, PLIC); i++) kmid[i] = umid ? umid[i] : 0;
+  sfence_vma(); // 页表项改变后刷新当前 hart 的 TLB。
+}
+
+// 按 L2、L1、L0 递归打印所有有效页表项。
+static void vmprintlevel(pagetable_t pt, int level, uint64 prefix) {
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pt[i];
+    if (!(pte & PTE_V)) continue;
+    uint64 va = prefix | ((uint64)i << PXSHIFT(level)); // 拼接当前层贡献的 VA 位。
+    uint64 pa = PTE2PA(pte);
+    char flags[5] = {(pte & PTE_R) ? 'r' : '-', (pte & PTE_W) ? 'w' : '-', // 生成 R/W/X/U 权限字符串。
+                     (pte & PTE_X) ? 'x' : '-', (pte & PTE_U) ? 'u' : '-', 0};
+    for (int j = 2; j >= level; j--) printf("||%s", j == level ? "" : "   ");
+    printf("idx: %d: ", i);
+    // 有 RWX 的是叶子映射；否则 PPN 指向下一层页表。
+    if (pte & (PTE_R | PTE_W | PTE_X))
+      printf("va: %p -> pa: %p, flags: %s\n", va, pa, flags);
+    else {
+      printf("pa: %p, flags: %s\n", pa, flags);
+      vmprintlevel((pagetable_t)pa, level - 1, va);
+    }
+  }
+}
+
+// 从根页表开始输出整棵页表树。
+void vmprint(pagetable_t pt) {
+  printf("page table %p\n", pt);
+  vmprintlevel(pt, 2, 0);
+}
 
 /*
  * create a direct-map page table for the kernel.
@@ -316,21 +396,13 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > len) n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  push_off(); // 关闭中断，避免 SUM 临时开启期间发生切换。
+  uint64 status = r_sstatus(); // 保存原状态，返回前完整恢复。
+  w_sstatus(status | SSTATUS_SUM); // 临时允许 S 模式读写 U=1 用户页。
+  int result = copyin_new(pagetable, dst, srcva, len); // 由硬件翻译用户虚拟地址。
+  w_sstatus(status); // 恢复原 sstatus，关闭临时权限。
+  pop_off(); // 恢复中断嵌套状态。
+  return result;
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -338,38 +410,13 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
-  uint64 n, va0, pa0;
-  int got_null = 0;
-
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > max) n = max;
-
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
-
-    srcva = va0 + PGSIZE;
-  }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+  push_off(); // 字符串复制同样需要 SUM 权限窗口。
+  uint64 status = r_sstatus();
+  w_sstatus(status | SSTATUS_SUM);
+  int result = copyinstr_new(pagetable, dst, srcva, max); // 直接按用户 VA 读取字符串。
+  w_sstatus(status);
+  pop_off();
+  return result;
 }
 
 // check if use global kpgtbl or not

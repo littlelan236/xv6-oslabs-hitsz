@@ -96,6 +96,8 @@ struct proc {
 
   // these are private to the process, so p->lock need not be held.
   uint64 kstack;               // Virtual address of kernel stack
+  uint64 kstack_pa;            // 内核栈物理地址，用于在独立内核页表中复用同一栈页。
+  pagetable_t k_pagetable;     // 本进程在内核态运行时使用的独立根页表。
   uint64 sz;                   // Size of process memory (bytes)
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S

@@ -39,6 +39,8 @@ int exec(char *path, char **argv) {
     if (ph.type != ELF_PROG_LOAD) continue;
     if (ph.memsz < ph.filesz) goto bad;
     if (ph.vaddr + ph.memsz < ph.vaddr) goto bad;
+    // 用户区不得覆盖 PLIC 设备映射，并为保护页和用户栈预留两页。
+    if (ph.vaddr + ph.memsz > PLIC - 2 * PGSIZE) goto bad;
     uint64 sz1;
     if ((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz)) == 0) goto bad;
     sz = sz1;
@@ -92,11 +94,15 @@ int exec(char *path, char **argv) {
   // Commit to the user image.
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
+  // 释放旧用户表之前，先让内核表引用新程序的用户映射。
+  kvmsync(p->k_pagetable, pagetable);
   p->sz = sz;
   p->trapframe->epc = elf.entry;  // initial program counter = main
   p->trapframe->sp = sp;          // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
 
+  // 仅打印 PID 1 成功 exec 后的页表，避免普通命令反复输出。
+  if (p->pid == 1) vmprint(p->pagetable);
   return argc;  // this ends up in a0, the first argument to main(argc, argv)
 
 bad:

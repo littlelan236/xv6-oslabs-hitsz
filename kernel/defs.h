@@ -159,6 +159,10 @@ int             uartgetc(void);
 
 // vm.c
 void            kvminit(void);
+pagetable_t     kvmcreate(void); // 创建包含内核必要映射的独立页表。
+void            kvmfree(pagetable_t); // 断开共享用户子树并释放私有页表结构。
+void            kvmsync(pagetable_t, pagetable_t); // 同步用户低地址映射到内核页表。
+void            vmprint(pagetable_t); // 按层级打印有效页表项。
 void            kvminithart(void);
 uint64          kvmpa(uint64);
 void            kvmmap(uint64, uint64, uint64, int);
@@ -178,6 +182,8 @@ uint64          walkaddr(pagetable_t, uint64);
 int             copyout(pagetable_t, uint64, char *, uint64);
 int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
+int             copyin_new(pagetable_t, char *, uint64, uint64); // 框架提供的直接用户内存复制。
+int             copyinstr_new(pagetable_t, char *, uint64, uint64); // 框架提供的直接用户字符串复制。
 int             test_pagetable();
 
 // plic.c

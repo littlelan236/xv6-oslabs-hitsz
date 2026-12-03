@@ -34,9 +34,10 @@ void procinit(void) {
     // guard page.
     char *pa = kalloc();
     if (pa == 0) panic("kalloc");
-    uint64 va = KSTACK((int)(p - proc));
-    kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
+    uint64 va = KSTACK((int)(p - proc));  // 计算该进程槽位的内核栈虚拟地址。
+    kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);  // 调用 mappages 在全局内核页表中创建对应 PTE。
     p->kstack = va;
+    p->kstack_pa = (uint64)pa; // 保存物理栈页，供进程内核页表建立同一栈映射。
   }
   kvminithart();
 }
@@ -112,6 +113,17 @@ found:
   }
 
   // Set up new context to start executing at forkret,
+  // 建立独立内核表；后续上下文切换前必须保证本进程内核栈可访问。
+  p->k_pagetable = kvmcreate();
+  // 根表创建失败或栈映射失败时，回收已分配资源并释放进程锁。
+  if (p->k_pagetable == 0 ||
+      mappages(p->k_pagetable, p->kstack, PGSIZE, p->kstack_pa, PTE_R | PTE_W) < 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
@@ -124,6 +136,9 @@ found:
 // including user pages.
 // p->lock must be held.
 static void freeproc(struct proc *p) {
+  // 先断开共享用户子树并释放私有内核表，再由下方用户表路径回收用户资源。
+  if (p->k_pagetable) kvmfree(p->k_pagetable);
+  p->k_pagetable = 0; // 清空已回收根指针，防止进程槽位复用时引用旧表。
   if (p->trapframe) kfree((void *)p->trapframe);
   p->trapframe = 0;
   if (p->pagetable) proc_freepagetable(p->pagetable, p->sz);
@@ -192,6 +207,8 @@ void userinit(void) {
   // and data into it.
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
+  // initcode 用户映射建立后，将其接入本进程内核页表。
+  kvmsync(p->k_pagetable, p->pagetable);
 
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
@@ -213,6 +230,8 @@ int growproc(int n) {
 
   sz = p->sz;
   if (n > 0) {
+    // 限制堆增长不超过 PLIC；差值比较避免先计算 sz+n 发生溢出。
+    if ((uint64)n > PLIC - sz) return -1;
     if ((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
       return -1;
     }
@@ -220,6 +239,8 @@ int growproc(int n) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
+  // 增长和收缩都可能改变用户页表结构，必须同步并刷新翻译。
+  kvmsync(p->k_pagetable, p->pagetable);
   return 0;
 }
 
@@ -242,6 +263,8 @@ int fork(void) {
     return -1;
   }
   np->sz = p->sz;
+  // 复制完成后接入子进程自己的用户表，不能错误引用父进程映射。
+  kvmsync(np->k_pagetable, np->pagetable);
 
   np->parent = p;
 
@@ -430,7 +453,10 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        w_satp(MAKE_SATP(p->k_pagetable)); // 在恢复进程上下文前切到其内核根表。
+        sfence_vma(); // 刷新当前 hart 的旧翻译，使用新页表。
         swtch(&c->context, &p->context);
+        kvminithart(); // 进程让出 CPU 后恢复调度器使用的全局内核页表。
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
