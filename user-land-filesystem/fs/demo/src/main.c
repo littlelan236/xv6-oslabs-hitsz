@@ -35,6 +35,8 @@ struct demo_super super;
 
 /* 挂载文件系统 */
 static void* demo_mount(struct fuse_conn_info * conn_info){
+    (void)conn_info;
+
     // 打开驱动
     char device_path[128] = {0};
     sprintf(device_path, "%s/" DEVICE_NAME, getpwuid(getuid())->pw_dir);
@@ -43,10 +45,14 @@ static void* demo_mount(struct fuse_conn_info * conn_info){
     printf("super.driver_fd: %d\n", super.driver_fd);
 
 
-    /* 填充super信息 */
-    super.sz_io = /* TODO */;
-    super.sz_disk = /* TODO */;
-    super.sz_blks = /* TODO */; 
+    /* 通过驱动查询设备容量和单次 IO 大小，避免依赖固定设备参数。 */
+    if (ddriver_ioctl(super.driver_fd, IOC_REQ_DEVICE_SIZE, &super.sz_disk) < 0 ||
+        ddriver_ioctl(super.driver_fd, IOC_REQ_DEVICE_IO_SZ, &super.sz_io) < 0) {
+        ddriver_close(super.driver_fd);
+        super.driver_fd = -1;
+        return NULL;
+    }
+    super.sz_blks = 2 * super.sz_io;
 
     return 0;
 }
@@ -64,15 +70,15 @@ static int demo_readdir(const char* path, void* buf, fuse_fill_dir_t filler, off
 
     char filename[128]; // 待填充的
 
-    /* 根据超级块的信息，从第500逻辑块读取一个dentry，ls将只固定显示这个文件名 */
-
-    /* TODO: 计算磁盘偏移off，并根据磁盘偏移off调用ddriver_seek移动磁盘头到磁盘偏移off处 */
-
-    /* TODO: 调用ddriver_read读出一个磁盘块到内存，512B */
-
-    /* TODO: 使用memcpy拷贝上述512B的前sizeof(demo_dentry)字节构建一个demo_dentry结构 */
-
-    /* TODO: 填充filename */
+    // 第 500 个逻辑块的开头由测试脚本预先写入文件名。
+    off_t off = 500 * super.sz_blks;
+    char block[512] = {0};
+    struct demo_dentry entry = {0};
+    ddriver_seek(super.driver_fd, off, SEEK_SET);
+    ddriver_read(super.driver_fd, block, sizeof(block));
+    memcpy(&entry, block, sizeof(entry));
+    memcpy(filename, entry.fname, sizeof(entry.fname));
+    filename[sizeof(entry.fname) - 1] = '\0';
 
     // 此处大家先不关注filler，已经帮同学写好，同学填充好filename即可
     return filler(buf, filename, NULL, 0);
@@ -84,7 +90,7 @@ static int demo_getattr(const char* path, struct stat *stbuf)
     if(strcmp(path, "/") == 0)
         stbuf->st_mode = DEMO_DEFAULT_PERM | S_IFDIR;            // 根目录是目录文件
     else
-        stbuf->st_mode = /* TODO: 显示为普通文件 */;            // 该文件显示为普通文件
+        stbuf->st_mode = DEMO_DEFAULT_PERM | S_IFREG;
     return 0;
 }
 

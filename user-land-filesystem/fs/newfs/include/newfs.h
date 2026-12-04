@@ -14,7 +14,7 @@
 #include "types.h"
 #include "stdint.h"
 
-#define NEWFS_MAGIC                  /* TODO: Define by yourself */
+#define NEWFS_MAGIC          0x4e465331
 #define NEWFS_DEFAULT_PERM    0777   /* 全权限打开 */
 
 /******************************************************************************
